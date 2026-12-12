@@ -185,6 +185,18 @@ pub struct ClientConfig {
 
     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
     pub(super) ech_mode: Option<EchMode>,
+    pub(super) legacy_session_id_generator: Option<LegacySessionIdGenerator>,
+}
+
+type LegacySessionIdCallback = dyn Fn(&[u8]) -> [u8; 32] + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct LegacySessionIdGenerator(pub(super) Arc<LegacySessionIdCallback>);
+
+impl fmt::Debug for LegacySessionIdGenerator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LegacySessionIdGenerator")
+    }
 }
 
 impl ClientConfig {
@@ -244,7 +256,7 @@ impl ClientConfig {
     /// is concerned only with cryptography, whereas this _also_ covers TLS-level
     /// configuration that NIST recommends, as well as ECH HPKE suites if applicable.
     pub fn fips(&self) -> FipsStatus {
-        if !self.require_ems {
+        if !self.require_ems || self.legacy_session_id_generator.is_some() {
             return FipsStatus::Unvalidated;
         }
 
@@ -782,6 +794,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             cert_compressors: compress::default_cert_compressors().to_vec(),
             cert_compression_cache: Arc::new(compress::CompressionCache::default()),
             ech_mode: self.state.client_ech_mode,
+            legacy_session_id_generator: None,
         })
     }
 }
@@ -791,7 +804,7 @@ pub(super) mod danger {
     use core::marker::PhantomData;
 
     use crate::client::WantsClientCert;
-    use crate::client::config::ClientConfig;
+    use crate::client::config::{ClientConfig, LegacySessionIdGenerator, Resumption};
     use crate::sync::Arc;
     use crate::verify::ServerVerifier;
     use crate::{ConfigBuilder, WantsVerifier};
@@ -807,6 +820,21 @@ pub(super) mod danger {
         /// Overrides the default `ServerVerifier` with something else.
         pub fn set_certificate_verifier(&mut self, verifier: Arc<dyn ServerVerifier>) {
             self.cfg.domain = self.cfg.domain.with_verifier(verifier);
+        }
+
+        /// Customize the initial ClientHello compatibility session ID.
+        ///
+        /// The callback receives the encoded handshake (including its header) with a
+        /// zero-filled 32-byte session ID. Retries reuse the returned ID. This disables
+        /// resumption and requires TLS 1.3 support over TCP without ECH or early data.
+        /// Never return an identifier that lets peers link independent connections.
+        pub fn set_legacy_session_id_generator(
+            &mut self,
+            generator: impl Fn(&[u8]) -> [u8; 32] + Send + Sync + 'static,
+        ) {
+            self.cfg.legacy_session_id_generator =
+                Some(LegacySessionIdGenerator(Arc::new(generator)));
+            self.cfg.resumption = Resumption::disabled();
         }
     }
 
