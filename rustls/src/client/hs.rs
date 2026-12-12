@@ -27,7 +27,7 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::kernel::KernelState;
 use crate::msgs::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-    ClientSessionTicket, ClientTicketRequest, Compression, EncryptedClientHello, ExtensionType,
+    ClientSessionTicket, ClientTicketRequest, Codec, Compression, EncryptedClientHello, ExtensionType,
     HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, KeyShareEntry, Message,
     MessagePayload, PskKeyExchangeModes, Random, ServerHelloPayload, ServerNamePayload, SessionId,
     SupportedEcPointFormats, SupportedProtocolVersions, TransportParameters,
@@ -460,7 +460,20 @@ impl ClientHelloInput {
             config_hash: config.config_hash(),
             server_name,
         };
+        let custom_id = config.legacy_session_id_generator.is_some();
+        if custom_id
+            && (protocol.is_quic()
+                || config.ech_mode.is_some()
+                || config.enable_early_data
+                || !config.supports_version(ProtocolVersion::TLSv1_3, protocol))
+        {
+            return Err(ApiMisuse::IncompatibleLegacySessionId.into());
+        }
+
         let mut resuming = ClientSessionValue::retrieve(&session_key, &config, output);
+        if custom_id && resuming.is_some() {
+            return Err(ApiMisuse::IncompatibleLegacySessionId.into());
+        }
         let session_id = match &mut resuming {
             Some(resuming) => {
                 debug!("Resuming session");
@@ -487,6 +500,7 @@ impl ClientHelloInput {
         // https://tools.ietf.org/html/rfc9001#section-8.4
         let session_id = match session_id {
             Some(session_id) => session_id,
+            None if custom_id => SessionId::from_bytes([0; 32]),
             None if output.quic().is_some() => SessionId::empty(),
             None if !config.supports_version(ProtocolVersion::TLSv1_3, protocol) => {
                 SessionId::empty()
@@ -855,6 +869,20 @@ fn emit_client_hello_for_retry(
     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
+    // Finalize before the transcript sees the message. The retry path and the
+    // server echo checks both use input.session_id.
+    if let Some(generator) = config
+        .legacy_session_id_generator
+        .as_ref()
+        .filter(|_| retryreq.is_none())
+    {
+        let id = SessionId::from_bytes((generator.0)(&chp.get_encoding()));
+        let HandshakePayload::ClientHello(hello) = &mut chp.0 else {
+            unreachable!();
+        };
+        hello.session_id = id;
+        input.session_id = id;
+    }
 
     let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
         // If we're performing ECH and resuming, then the PSK binder will have been dealt with

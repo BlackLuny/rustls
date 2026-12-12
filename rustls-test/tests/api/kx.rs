@@ -597,3 +597,121 @@ impl HybridKeyExchange for FakeHybridActive {
         self
     }
 }
+
+#[test]
+fn custom_session_id_is_signed_once_and_survives_hello_retry() {
+    let provider = provider::DEFAULT_PROVIDER;
+    for (groups, kind) in [
+        (vec![provider::kx_group::X25519], HandshakeKind::Full),
+        (
+            vec![provider::kx_group::SECP384R1, provider::kx_group::X25519],
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ] {
+        let mut config = make_client_config_with_kx_groups(KeyType::default(), groups, &provider);
+        let server_config = make_server_config_with_kx_groups(
+            KeyType::default(),
+            vec![provider::kx_group::X25519],
+            &provider,
+        );
+        let signed = Arc::new(std::sync::OnceLock::new());
+        let captured = signed.clone();
+        config
+            .dangerous()
+            .set_legacy_session_id_generator(move |hello| {
+                assert_eq!(hello[0], 1);
+                assert_eq!(hello[38], 32);
+                assert_eq!(&hello[39..71], &[0; 32]);
+                captured.set(hello.to_vec()).expect("signed twice");
+                [0x5a; 32]
+            });
+
+        let mut output = Vec::new();
+        let (mut client, mut server) = make_pair_for_configs(config, server_config, &mut output);
+        let mut expected = signed.get().unwrap().clone();
+        expected[39..71].fill(0x5a);
+        assert_eq!(&output[5..], expected);
+        do_handshake(
+            &mut VecInput::default(),
+            &mut output,
+            &mut client,
+            &mut VecInput::default(),
+            &mut Vec::new(),
+            &mut server,
+        );
+        assert_eq!(client.handshake_kind(), Some(kind));
+        assert_eq!(server.handshake_kind(), Some(kind));
+    }
+}
+
+#[test]
+fn custom_session_id_rejects_incompatible_transports_before_signing() {
+    use rustls::error::ApiMisuse;
+    use rustls_test::{make_client_config, server_name};
+
+    let mut config = make_client_config(KeyType::default(), &provider::DEFAULT_PROVIDER);
+    config
+        .dangerous()
+        .set_legacy_session_id_generator(|_| panic!("incompatible configuration"));
+
+    let mut tls12 = make_client_config(
+        KeyType::default(),
+        &CryptoProvider {
+            tls13_cipher_suites: Cow::Borrowed(&[]),
+            ..provider::DEFAULT_PROVIDER
+        },
+    );
+    tls12
+        .dangerous()
+        .set_legacy_session_id_generator(|_| panic!("TLS 1.2 only"));
+    assert!(matches!(
+        Arc::new(tls12)
+            .connect(server_name("localhost"))
+            .build(&mut Vec::new()),
+        Err(Error::ApiMisuse(ApiMisuse::IncompatibleLegacySessionId))
+    ));
+
+    let mut early = config.clone();
+    early.enable_early_data = true;
+    let mut output = Vec::new();
+    assert!(matches!(
+        Arc::new(early)
+            .connect(server_name("localhost"))
+            .build(&mut output),
+        Err(Error::ApiMisuse(ApiMisuse::IncompatibleLegacySessionId))
+    ));
+    assert!(output.is_empty());
+    assert!(matches!(
+        Arc::new(config)
+            .connect(server_name("localhost"))
+            .build_quic(rustls::quic::Version::V1, Vec::new()),
+        Err(Error::ApiMisuse(ApiMisuse::IncompatibleLegacySessionId))
+    ));
+}
+
+#[test]
+fn custom_session_id_preserves_server_trust_checks() {
+    use rustls::error::CertificateError;
+
+    let provider = provider::DEFAULT_PROVIDER;
+    let mut config = rustls_test::make_client_config(KeyType::Rsa2048, &provider);
+    config
+        .dangerous()
+        .set_legacy_session_id_generator(|_| [0x5a; 32]);
+    let server_config = make_server_config(KeyType::EcdsaP256, &provider);
+    let mut output = Vec::new();
+    let (mut client, mut server) = make_pair_for_configs(config, server_config, &mut output);
+    let error = do_handshake_until_error(
+        &mut VecInput::default(),
+        &mut output,
+        &mut client,
+        &mut VecInput::default(),
+        &mut Vec::new(),
+        &mut server,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        ErrorFromPeer::Client(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+    );
+}

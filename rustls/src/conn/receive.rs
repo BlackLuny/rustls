@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::marker::PhantomData;
 use core::mem;
 use core::ops::Range;
@@ -773,6 +774,10 @@ impl InboundUnborrowedRecord {
     }
 }
 
+std::thread_local! {
+    static RECORD_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A buffer of TLS bytes read from a socket, stored in a `Vec<u8>`.
 #[derive(Default, Debug)]
 pub struct VecInput {
@@ -783,6 +788,7 @@ pub struct VecInput {
 
     /// What size prefix of `buf` is used.
     used: usize,
+    reuse_record_buffer: bool,
 
     /// Whether we've seen a 0-byte read.
     has_seen_eof: bool,
@@ -792,6 +798,38 @@ pub struct VecInput {
 }
 
 impl VecInput {
+    const READ_SIZE: usize = 4096;
+
+    /// Reuse one bounded incoming record allocation per thread.
+    ///
+    /// Opt in when feeding complete records. Partial records remain in this
+    /// input. The default socket buffering policy is unchanged when disabled.
+    pub fn set_incoming_record_buffer_reuse(&mut self, reuse: bool) {
+        self.reuse_record_buffer = reuse;
+    }
+
+    fn recycle_buffer(&mut self) {
+        // Reject oversized handshake allocations, allowing normal Vec growth.
+        const MAX_CAPACITY: usize = 2 * (crate::msgs::MAX_PAYLOAD as usize + 5);
+        if self.buf.len() <= Self::READ_SIZE {
+            return;
+        }
+        let mut buf = mem::take(&mut self.buf);
+        if buf.capacity() > MAX_CAPACITY {
+            return;
+        }
+
+        // A different caller's Read implementation can inspect the entire
+        // destination slice. Never let it see another session's plaintext.
+        let _ = RECORD_BUFFER.try_with(|slot| {
+            let mut cached = slot.borrow_mut();
+            if buf.len() > cached.len() {
+                buf.fill(0);
+                *cached = buf;
+            }
+        });
+    }
+
     /// Discard `taken` bytes from the start of our buffer.
     pub(crate) fn discard(&mut self, taken: usize) {
         if taken < self.used {
@@ -811,8 +849,11 @@ impl VecInput {
             self.buf
                 .copy_within(taken..self.used, 0);
             self.used -= taken;
-        } else if taken >= self.used {
+        } else {
             self.used = 0;
+            if self.reuse_record_buffer {
+                self.recycle_buffer();
+            }
         }
     }
 
@@ -852,7 +893,14 @@ impl VecInput {
         /// service.
         const MAX_HANDSHAKE_SIZE: usize = 0xffff;
 
-        const READ_SIZE: usize = 4096;
+        if self.reuse_record_buffer && self.used == 0 {
+            let _ = RECORD_BUFFER.try_with(|slot| {
+                let mut cached = slot.borrow_mut();
+                if cached.len() > self.buf.len() {
+                    self.buf = mem::take(&mut *cached);
+                }
+            });
+        }
 
         // We allow a maximum of 64k of buffered data. Given that the first read of such a
         // payload will only ever be 4k bytes, the next time we come around here we allow a
@@ -868,10 +916,10 @@ impl VecInput {
         // make sure to reduce the buffer size again (large messages should be rare).
         // Also, reduce the buffer size if there are neither full nor partial messages in it,
         // which usually means that the other side suspended sending data.
-        let need_capacity = Ord::min(MAX_HANDSHAKE_SIZE, self.used + READ_SIZE);
+        let need_capacity = Ord::min(MAX_HANDSHAKE_SIZE, self.used + Self::READ_SIZE);
         if need_capacity > self.buf.len() {
             self.buf.resize(need_capacity, 0);
-        } else if self.used == 0 || self.buf.len() > MAX_HANDSHAKE_SIZE {
+        } else if (self.used == 0 && !self.reuse_record_buffer) || self.buf.len() > MAX_HANDSHAKE_SIZE {
             self.buf.resize(need_capacity, 0);
             self.buf.shrink_to(need_capacity);
         }
@@ -987,3 +1035,45 @@ pub trait TlsInputBuffer {
 /// cf. BoringSSL's `kMaxEmptyRecords`
 /// <https://github.com/google/boringssl/blob/dec5989b793c56ad4dd32173bd2d8595ca78b398/ssl/tls_record.cc#L124-L128>
 const ALLOWED_CONSECUTIVE_EMPTY_FRAGMENTS_MAX: u8 = 32;
+
+#[cfg(test)]
+mod record_buffer_tests {
+    use super::{RECORD_BUFFER, VecInput};
+
+    #[test]
+    fn reuse_requires_empty_input_and_clears_plaintext() {
+        let mut first = VecInput::default();
+        first.set_incoming_record_buffer_reuse(true);
+        let mut record = &[0xa5; 8192][..];
+        assert_eq!(first.read(&mut record).unwrap(), 4096);
+        assert_eq!(first.read(&mut record).unwrap(), 4096);
+        let allocation = first.buf.as_ptr();
+
+        first.discard(8190);
+        assert_eq!(first.filled_mut(), &[0xa5, 0xa5]);
+        RECORD_BUFFER.with(|slot| assert!(slot.borrow().is_empty()));
+        first.discard(2);
+        assert_eq!(first.buf.capacity(), 0);
+
+        let mut normal = VecInput::default();
+        normal.prepare_read().unwrap();
+        assert_eq!(normal.buf.len(), VecInput::READ_SIZE);
+        let mut second = VecInput::default();
+        second.set_incoming_record_buffer_reuse(true);
+        second.prepare_read().unwrap();
+        assert_eq!(second.buf.as_ptr(), allocation);
+        assert_eq!(second.buf, [0; 8192]);
+        RECORD_BUFFER.with(|slot| assert!(slot.borrow().is_empty()));
+    }
+
+    #[test]
+    fn oversized_handshake_is_never_cached() {
+        let mut input = VecInput::default();
+        input.set_incoming_record_buffer_reuse(true);
+        input.buf.resize(0xffff, 0);
+        input.used = input.buf.len();
+        input.discard(input.used);
+        assert_eq!(input.buf.capacity(), 0);
+        RECORD_BUFFER.with(|slot| assert_eq!(slot.borrow().capacity(), 0));
+    }
+}

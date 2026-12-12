@@ -1554,6 +1554,10 @@ fn join<T: fmt::Debug>(items: &[T]) -> String {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiMisuse {
+    /// A custom compatibility session ID needs TLS 1.3 over TCP without
+    /// ECH, early data or a resumed session.
+    IncompatibleLegacySessionId,
+
     /// Trying to resume a session with an unknown cipher suite.
     ResumingFromUnknownCipherSuite(CipherSuite),
 
